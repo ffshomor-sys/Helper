@@ -18,43 +18,45 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Find Project Root and Build Debug APK
-        id: build_apk
+      - name: Extract project ZIP
         run: |
-          echo "Current directory: $(pwd)"
-          ls -la
+          mkdir -p extracted
+          unzip -o InstaFAOverlay.zip -d extracted
+
+      - name: Find Gradle project and build APK
+        run: |
+          echo "Searching for gradlew..."
+          GRADLEW=$(find extracted -name "gradlew" -type f | head -n 1)
           
-          # gradlew বা build.gradle কোন ফোল্ডারে আছে খুঁজে বের করা
-          GRADLEW_PATH=$(find . -name "gradlew" -type f | head -n 1)
-          BUILD_GRADLE_PATH=$(find . -name "build.gradle" -o -name "build.gradle.kts" | head -n 1)
-          
-          if [ -n "$GRADLEW_PATH" ]; then
-            PROJECT_DIR=$(dirname "$GRADLEW_PATH")
-            echo "Found gradlew in: $PROJECT_DIR"
-            cd "$PROJECT_DIR"
-            chmod +x ./gradlew
-            ./gradlew assembleDebug
-          elif [ -n "$BUILD_GRADLE_PATH" ]; then
-            PROJECT_DIR=$(dirname "$BUILD_GRADLE_PATH")
-            echo "Found build.gradle in: $PROJECT_DIR"
-            cd "$PROJECT_DIR"
-            gradle assembleDebug
+          if [ -z "$GRADLEW" ]; then
+            echo "gradlew not found, searching for settings.gradle..."
+            SETTINGS=$(find extracted -name "settings.gradle" -o -name "settings.gradle.kts" | head -n 1)
+            if [ -z "$SETTINGS" ]; then
+              echo "ERROR: No Gradle project found inside the ZIP."
+              echo "ZIP contents:"
+              find extracted -maxdepth 4 -type f | head -n 50
+              exit 1
+            fi
+            PROJECT_DIR=$(dirname "$SETTINGS")
           else
-            echo "Error: Neither gradlew nor build.gradle found in the repository!"
-            exit 1
+            PROJECT_DIR=$(dirname "$GRADLEW")
           fi
           
-          # APK ফাইলটি কোথায় তৈরি হলো তা খুঁজে বের করা
-          APK_PATH=$(find . -name "app-debug.apk" | head -n 1)
-          echo "APK generated at: $APK_PATH"
-          echo "apk_path=$APK_PATH" >> $GITHUB_OUTPUT
+          echo "Project directory: $PROJECT_DIR"
+          cd "$PROJECT_DIR"
+          
+          if [ -f "gradlew" ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleDebug
+          else
+            gradle assembleDebug
+          fi
+          
+          echo "APK files generated:"
+          find . -name "*.apk" -type f
 
       - name: Upload APK
-        if: steps.build_apk.outputs.apk_path != ''
         uses: actions/upload-artifact@v4
         with:
           name: debug-apk
-          path: ${{ steps.build_apk.outputs.apk_path }}
+          path: extracted/**/build/outputs/apk/debug/*.apk
