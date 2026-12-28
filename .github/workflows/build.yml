@@ -564,6 +564,418 @@ jobs:
           with open(os.path.join(base, "BrowserTickHelper.kt"), "w", encoding="utf-8") as f:
               f.write(helper_code)
 
+          warp_ui_code = textwrap.dedent(r'''package com.example.insta2faoverlay
+
+          import android.animation.ArgbEvaluator
+          import android.animation.ValueAnimator
+          import android.app.Activity
+          import android.content.Context
+          import android.content.res.ColorStateList
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.LinearGradient
+          import android.graphics.Paint
+          import android.graphics.RectF
+          import android.graphics.Shader
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Handler
+          import android.os.Looper
+          import android.util.TypedValue
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.animation.DecelerateInterpolator
+          import android.view.animation.OvershootInterpolator
+          import android.widget.Button
+          import android.widget.FrameLayout
+          import android.widget.ImageView
+          import android.widget.LinearLayout
+          import android.widget.ProgressBar
+          import android.widget.TextView
+
+          object WarpUiStyler {
+
+              private var splashShownForProcess = false
+
+              fun apply(activity: Activity) {
+                  val contentRoot = activity.findViewById<ViewGroup>(android.R.id.content) ?: return
+                  contentRoot.post {
+                      transformMainScreen(activity, contentRoot)
+                      if (!splashShownForProcess) {
+                          splashShownForProcess = true
+                          showSplashOverlay(activity, contentRoot)
+                      }
+                  }
+              }
+
+              private fun showSplashOverlay(activity: Activity, root: ViewGroup) {
+                  val density = activity.resources.displayMetrics.density
+
+                  val splash = FrameLayout(activity).apply {
+                      layoutParams = FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.MATCH_PARENT
+                      )
+                      background = GradientDrawable(
+                          GradientDrawable.Orientation.TOP_BOTTOM,
+                          intArrayOf(
+                              Color.parseColor("#FFFFFF"),
+                              Color.parseColor("#F4F3FF"),
+                              Color.parseColor("#EAE8FF")
+                          )
+                      )
+                      isClickable = true
+                      isFocusable = true
+                      elevation = 40f * density
+                  }
+
+                  val centerBox = LinearLayout(activity).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER_HORIZONTAL
+                      layoutParams = FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          Gravity.CENTER
+                      )
+                  }
+
+                  val logoCard = FrameLayout(activity).apply {
+                      val size = (108 * density).toInt()
+                      layoutParams = LinearLayout.LayoutParams(size, size).apply {
+                          bottomMargin = (20 * density).toInt()
+                      }
+                      background = GradientDrawable().apply {
+                          shape = GradientDrawable.OVAL
+                          setColor(Color.WHITE)
+                          setStroke((2 * density).toInt(), Color.parseColor("#E0DCFF"))
+                      }
+                      elevation = 10f * density
+                      scaleX = 0.72f
+                      scaleY = 0.72f
+                      alpha = 0f
+                  }
+
+                  val logoImg = ImageView(activity).apply {
+                      val pad = (18 * density).toInt()
+                      setPadding(pad, pad, pad, pad)
+                      scaleType = ImageView.ScaleType.FIT_CENTER
+                      layoutParams = FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          Gravity.CENTER
+                      )
+                      try {
+                          setImageDrawable(activity.applicationInfo.loadIcon(activity.packageManager))
+                      } catch (_: Exception) {}
+                  }
+                  logoCard.addView(logoImg)
+
+                  val titleTv = TextView(activity).apply {
+                      text = "Insta 2FA Overlay"
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+                      setTextColor(Color.parseColor("#1A1A2E"))
+                      typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                      gravity = Gravity.CENTER
+                      alpha = 0f
+                      translationY = 12f * density
+                  }
+
+                  val subTv = TextView(activity).apply {
+                      text = "Fast & Secure 2FA Assistant"
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                      setTextColor(Color.parseColor("#6B7280"))
+                      gravity = Gravity.CENTER
+                      layoutParams = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+                      ).apply {
+                          topMargin = (6 * density).toInt()
+                          bottomMargin = (28 * density).toInt()
+                      }
+                      alpha = 0f
+                  }
+
+                  val loader = ProgressBar(activity).apply {
+                      val s = (28 * density).toInt()
+                      layoutParams = LinearLayout.LayoutParams(s, s)
+                      indeterminateTintList = ColorStateList.valueOf(Color.parseColor("#5850EC"))
+                      alpha = 0f
+                  }
+
+                  centerBox.addView(logoCard)
+                  centerBox.addView(titleTv)
+                  centerBox.addView(subTv)
+                  centerBox.addView(loader)
+                  splash.addView(centerBox)
+                  root.addView(splash)
+
+                  logoCard.animate()
+                      .scaleX(1f)
+                      .scaleY(1f)
+                      .alpha(1f)
+                      .setDuration(550L)
+                      .setInterpolator(OvershootInterpolator(1.2f))
+                      .start()
+
+                  titleTv.animate()
+                      .alpha(1f)
+                      .translationY(0f)
+                      .setStartDelay(180L)
+                      .setDuration(420L)
+                      .setInterpolator(DecelerateInterpolator())
+                      .start()
+
+                  subTv.animate()
+                      .alpha(1f)
+                      .setStartDelay(280L)
+                      .setDuration(380L)
+                      .start()
+
+                  loader.animate()
+                      .alpha(1f)
+                      .setStartDelay(360L)
+                      .setDuration(320L)
+                      .start()
+
+                  Handler(Looper.getMainLooper()).postDelayed({
+                      if (!activity.isFinishing && !activity.isDestroyed) {
+                          splash.animate()
+                              .alpha(0f)
+                              .setDuration(420L)
+                              .withEndAction {
+                                  root.removeView(splash)
+                              }
+                              .start()
+                      }
+                  }, 2200L)
+              }
+
+              private fun transformMainScreen(activity: Activity, root: ViewGroup) {
+                  val density = activity.resources.displayMetrics.density
+                  val allViews = ArrayList<View>()
+                  collectViews(root, allViews)
+
+                  val actionBtn = allViews.firstOrNull { v ->
+                      v is Button && (
+                          v.text.toString().contains("Activate", true) ||
+                          v.text.toString().contains("Deactivate", true) ||
+                          v.text.toString().contains("Toolbar", true) ||
+                          v.text.toString().contains("Floating", true) ||
+                          v.text.toString().contains("Overlay", true) ||
+                          v.text.toString().contains("Start", true) ||
+                          v.text.toString().contains("Stop", true)
+                      )
+                  } as? Button ?: return
+
+                  val statusTv = allViews.firstOrNull { v ->
+                      v is TextView && v !is Button && (
+                          v.text.toString().contains("Status", true) ||
+                          v.text.toString().contains("Hidden", true) ||
+                          v.text.toString().contains("Active", true) ||
+                          v.text.toString().contains("Visible", true)
+                      )
+                  } as? TextView
+
+                  val parent = actionBtn.parent as? LinearLayout ?: return
+                  if (parent.findViewWithTag<View>("warp_big_toggle") != null) return
+
+                  // Soft premium background for screen
+                  root.background = GradientDrawable(
+                      GradientDrawable.Orientation.TOP_BOTTOM,
+                      intArrayOf(
+                          Color.parseColor("#FFFFFF"),
+                          Color.parseColor("#F5F6FA")
+                      )
+                  )
+
+                  actionBtn.visibility = View.GONE
+
+                  val toggle = WarpToggleView(activity).apply {
+                      tag = "warp_big_toggle"
+                      val w = (164 * density).toInt()
+                      val h = (88 * density).toInt()
+                      layoutParams = LinearLayout.LayoutParams(w, h).apply {
+                          gravity = Gravity.CENTER_HORIZONTAL
+                          topMargin = (20 * density).toInt()
+                          bottomMargin = (20 * density).toInt()
+                      }
+                      setOnClickListener {
+                          actionBtn.performClick()
+                      }
+                  }
+
+                  val insertIndex = if (statusTv != null && statusTv.parent === parent) {
+                      parent.indexOfChild(statusTv)
+                  } else {
+                      parent.indexOfChild(actionBtn)
+                  }
+
+                  parent.addView(toggle, insertIndex)
+
+                  var lastActive: Boolean? = null
+                  val syncState = {
+                      val btnText = actionBtn.text?.toString() ?: ""
+                      val stText = statusTv?.text?.toString() ?: ""
+                      val isActive =
+                          btnText.contains("Deactivate", true) ||
+                          btnText.contains("Stop", true) ||
+                          btnText.contains("Hide", true) ||
+                          btnText.contains("Disable", true) ||
+                          stText.contains("Active", true) ||
+                          stText.contains("Running", true) ||
+                          stText.contains("Visible", true) ||
+                          stText.contains("Shown", true)
+
+                      if (lastActive == null) {
+                          toggle.setChecked(isActive, animate = false)
+                          lastActive = isActive
+                      } else if (lastActive != isActive) {
+                          toggle.setChecked(isActive, animate = true)
+                          lastActive = isActive
+                      }
+
+                      statusTv?.let {
+                          it.setTextColor(
+                              if (isActive) Color.parseColor("#5850EC")
+                              else Color.parseColor("#1F2937")
+                          )
+                      }
+                  }
+
+                  syncState()
+                  parent.viewTreeObserver.addOnGlobalLayoutListener {
+                      syncState()
+                  }
+              }
+
+              private fun collectViews(group: ViewGroup, out: MutableList<View>) {
+                  for (i in 0 until group.childCount) {
+                      val child = group.getChildAt(i)
+                      out.add(child)
+                      if (child is ViewGroup) {
+                          collectViews(child, out)
+                      }
+                  }
+              }
+
+              private class WarpToggleView(context: Context) : View(context) {
+                  private var checked = false
+                  private var progress = 0f
+                  private var animator: ValueAnimator? = null
+
+                  private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+                  private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                      style = Paint.Style.STROKE
+                      color = Color.parseColor("#D1D5DB")
+                  }
+                  private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                      color = Color.parseColor("#22000000")
+                  }
+                  private val thumbPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                      color = Color.WHITE
+                  }
+                  private val trackRect = RectF()
+                  private val argbEvaluator = ArgbEvaluator()
+
+                  private val offColor = Color.parseColor("#E5E7EB")
+                  private val onStartColor = Color.parseColor("#5850EC")
+                  private val onEndColor = Color.parseColor("#7C3AED")
+
+                  fun setChecked(isChecked: Boolean, animate: Boolean) {
+                      checked = isChecked
+                      val target = if (isChecked) 1f else 0f
+                      animator?.cancel()
+                      if (!animate) {
+                          progress = target
+                          invalidate()
+                          return
+                      }
+                      animator = ValueAnimator.ofFloat(progress, target).apply {
+                          duration = 280L
+                          interpolator = DecelerateInterpolator()
+                          addUpdateListener {
+                              progress = it.animatedValue as Float
+                              invalidate()
+                          }
+                          start()
+                      }
+                  }
+
+                  override fun onDraw(canvas: Canvas) {
+                      super.onDraw(canvas)
+                      val d = resources.displayMetrics.density
+                      val pad = 4f * d
+                      trackRect.set(pad, pad, width - pad, height - pad)
+                      val radius = trackRect.height() / 2f
+
+                      if (progress <= 0.01f) {
+                          trackPaint.shader = null
+                          trackPaint.color = offColor
+                      } else if (progress >= 0.99f) {
+                          trackPaint.shader = LinearGradient(
+                              trackRect.left, trackRect.top,
+                              trackRect.right, trackRect.bottom,
+                              onStartColor, onEndColor,
+                              Shader.TileMode.CLAMP
+                          )
+                      } else {
+                          trackPaint.shader = null
+                          val blended = argbEvaluator.evaluate(progress, offColor, onStartColor) as Int
+                          trackPaint.color = blended
+                      }
+
+                      canvas.drawRoundRect(trackRect, radius, radius, trackPaint)
+
+                      if (progress < 0.99f) {
+                          borderPaint.strokeWidth = 1.5f * d
+                          borderPaint.alpha = ((1f - progress) * 255).toInt()
+                          canvas.drawRoundRect(trackRect, radius, radius, borderPaint)
+                      }
+
+                      val thumbMargin = 8f * d
+                      val thumbRadius = (trackRect.height() - thumbMargin * 2f) / 2f
+                      val minCx = trackRect.left + thumbMargin + thumbRadius
+                      val maxCx = trackRect.right - thumbMargin - thumbRadius
+                      val cx = minCx + (maxCx - minCx) * progress
+                      val cy = trackRect.centerY()
+
+                      // Soft elevation shadow under thumb
+                      canvas.drawCircle(cx, cy + 2.5f * d, thumbRadius + 1f * d, shadowPaint)
+                      // White thumb circle
+                      canvas.drawCircle(cx, cy, thumbRadius, thumbPaint)
+                  }
+              }
+          }
+          ''').lstrip()
+
+          with open(os.path.join(base, "WarpUiStyler.kt"), "w", encoding="utf-8") as f:
+              f.write(warp_ui_code)
+
+          main_path = os.path.join(base, "MainActivity.kt")
+          if os.path.exists(main_path):
+              with open(main_path, "r", encoding="utf-8") as f:
+                  main_code = f.read()
+
+              if "WarpUiStyler.apply(this)" not in main_code:
+                  m = re.search(r'\bsetContentView\s*\(', main_code)
+                  if m:
+                      p_start = main_code.find('(', m.start())
+                      depth = 0
+                      p_end = p_start
+                      for i in range(p_start, len(main_code)):
+                          if main_code[i] == '(':
+                              depth += 1
+                          elif main_code[i] == ')':
+                              depth -= 1
+                              if depth == 0:
+                                  p_end = i + 1
+                                  break
+                      main_code = main_code[:p_end] + "\n        WarpUiStyler.apply(this)" + main_code[p_end:]
+                      with open(main_path, "w", encoding="utf-8") as f:
+                          f.write(main_code)
+                      print("Hooked WarpUiStyler into MainActivity.kt!")
+
           overlay_path = os.path.join(base, "OverlayToolbarService.kt")
           with open(overlay_path, "r", encoding="utf-8") as f:
               overlay_code = f.read()
