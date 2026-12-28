@@ -23,7 +23,7 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Find and Restore Original Project ZIP from Git History
+      - name: Restore Original Project ZIP from Git History
         run: |
           python3 - << 'PYEOF'
           import subprocess, sys
@@ -71,7 +71,7 @@ jobs:
           mkdir -p extracted
           unzip -o original.zip -d extracted
 
-      - name: Patch Kotlin code safely (Restore UI + Add Checkboxes)
+      - name: Patch Kotlin code cleanly
         run: |
           python3 - << 'PYEOF'
           import os, re, sys, textwrap
@@ -88,7 +88,6 @@ jobs:
 
           print("Kotlin source dir:", base)
 
-          # Read AppConstants.kt to extract exact package names
           app_const_path = os.path.join(base, "AppConstants.kt")
           app_const_code = ""
           if os.path.exists(app_const_path):
@@ -97,19 +96,18 @@ jobs:
 
           def find_pkg(keyword, default):
               m = re.search(r'["\']([^"\']*' + keyword + r'[^"\']*)["\']', app_const_code, re.IGNORECASE)
-              return m.group(1) if m else default
+              if m and ('.' in m.group(1)):
+                  return m.group(1)
+              return default
 
           pkg_chrome = find_pkg("chrome", "com.android.chrome")
           pkg_firefox = find_pkg("focus", "org.mozilla.focus")
-          if pkg_firefox == "org.mozilla.focus":
-              pkg_firefox = find_pkg("firefox", "org.mozilla.focus")
           pkg_brave = find_pkg("brave", "com.brave.browser")
-          pkg_quetta = find_pkg("quetta", "com.quetta.browser")
+          pkg_quetta = find_pkg("quetta", "org.quetta.browser")
 
-          print(f"Detected packages: chrome={pkg_chrome}, firefox={pkg_firefox}, brave={pkg_brave}, quetta={pkg_quetta}")
+          print(f"Packages: chrome={pkg_chrome}, firefox={pkg_firefox}, brave={pkg_brave}, quetta={pkg_quetta}")
 
-          # 1. Write updated BrowserLauncher.kt (safe + opens selected browser)
-          browser_launcher_code = """package com.example.insta2faoverlay
+          browser_launcher_code = textwrap.dedent(r'''package com.example.insta2faoverlay
 
           import android.app.usage.UsageEvents
           import android.app.usage.UsageStatsManager
@@ -216,26 +214,22 @@ jobs:
               fun openInstagram2FASettings(context: Context) {
                   val url = normalizeUrl(AppConstants.INSTAGRAM_2FA_URL)
 
-                  // 1. Tick করা ব্রাউজার থাকলে সরাসরি সেখানেই খুলবে
                   val selectedPkg = getSelectedBrowser(context)
                   if (selectedPkg != null && openUrlInPackage(context, selectedPkg, url)) {
                       return
                   }
 
-                  // 2. Tick না থাকলে বর্তমানে ওপেন থাকা ব্রাউজার খুঁজবে
                   val installedBrowsers = getInstalledBrowserPackages(context)
                   val currentBrowser = findCurrentBrowserPackage(context, installedBrowsers)
                   if (currentBrowser != null && openUrlInPackage(context, currentBrowser, url)) {
                       return
                   }
 
-                  // 3. ডিফল্ট ব্রাউজারে খুলবে (Instagram অ্যাপে নয়)
                   val defaultBrowser = getDefaultBrowserPackage(context, installedBrowsers)
                   if (defaultBrowser != null && openUrlInPackage(context, defaultBrowser, url)) {
                       return
                   }
 
-                  // 4. অন্য যেকোনো ইনস্টল করা ব্রাউজারে খুলবে
                   for (pkg in installedBrowsers) {
                       if (openUrlInPackage(context, pkg, url)) {
                           return
@@ -412,13 +406,12 @@ jobs:
                   }
               }
           }
-          """.lstrip()
+          ''').lstrip()
 
           with open(os.path.join(base, "BrowserLauncher.kt"), "w", encoding="utf-8") as f:
               f.write(browser_launcher_code)
 
-          # 2. Write BrowserTickHelper.kt (wraps existing buttons with CheckBox safely)
-          helper_code = """package com.example.insta2faoverlay
+          helper_code = textwrap.dedent(r'''package com.example.insta2faoverlay
 
           import android.content.Context
           import android.content.res.ColorStateList
@@ -544,7 +537,7 @@ jobs:
                   }
               }
           }
-          """.lstrip()
+          ''').lstrip()
 
           helper_code = helper_code.replace("__PKG_CHROME__", pkg_chrome)
           helper_code = helper_code.replace("__PKG_FIREFOX__", pkg_firefox)
@@ -554,54 +547,47 @@ jobs:
           with open(os.path.join(base, "BrowserTickHelper.kt"), "w", encoding="utf-8") as f:
               f.write(helper_code)
 
-          # 3. Inject attachTicks after windowManager.addView(...) in original OverlayToolbarService.kt
           overlay_path = os.path.join(base, "OverlayToolbarService.kt")
           with open(overlay_path, "r", encoding="utf-8") as f:
               overlay_code = f.read()
 
-          def inject_attach_ticks(code):
-              pattern = re.compile(r'\b(?:windowManager|wm|mWindowManager)\s*\.addView\s*\(\s*([\w.]+)\s*,')
-              pos = 0
-              injected = 0
-              result = ""
-              while True:
-                  m = pattern.search(code, pos)
-                  if not m:
-                      result += code[pos:]
-                      break
-                  view_arg = m.group(1)
-                  paren_start = code.find('(', m.start())
-                  depth = 0
-                  end = paren_start
-                  for i in range(paren_start, len(code)):
-                      if code[i] == '(':
-                          depth += 1
-                      elif code[i] == ')':
-                          depth -= 1
-                          if depth == 0:
-                              end = i + 1
-                              break
-                  result += code[pos:end]
-                  result += f"\n        BrowserTickHelper.attachTicks({view_arg})"
-                  pos = end
-                  injected += 1
-              return result, injected
+          pattern = re.compile(r'\b(?:windowManager|wm|mWindowManager)\s*\.addView\s*\(\s*([\w.]+)\s*,')
+          pos = 0
+          injected = 0
+          result = ""
+          while True:
+              m = pattern.search(overlay_code, pos)
+              if not m:
+                  result += overlay_code[pos:]
+                  break
+              view_arg = m.group(1)
+              paren_start = overlay_code.find('(', m.start())
+              depth = 0
+              end = paren_start
+              for i in range(paren_start, len(overlay_code)):
+                  if overlay_code[i] == '(':
+                      depth += 1
+                  elif overlay_code[i] == ')':
+                      depth -= 1
+                      if depth == 0:
+                          end = i + 1
+                          break
+              result += overlay_code[pos:end]
+              result += f"\n        {view_arg}.post {{ BrowserTickHelper.attachTicks({view_arg}) }}"
+              pos = end
+              injected += 1
 
-          overlay_code, count = inject_attach_ticks(overlay_code)
-          print(f"Injected BrowserTickHelper.attachTicks after windowManager.addView: count={count}")
-
-          if count == 0:
-              # Fallback: inject after onCreate or any .addView(view, params)
-              overlay_code = re.sub(
+          if injected == 0:
+              result = re.sub(
                   r'(\.addView\s*\(\s*([\w.]+)\s*,\s*[^)]+\))',
-                  r'\1\n        BrowserTickHelper.attachTicks(\2)',
+                  r'\1\n        \2.post { BrowserTickHelper.attachTicks(\2) }',
                   overlay_code
               )
 
           with open(overlay_path, "w", encoding="utf-8") as f:
-              f.write(overlay_code)
+              f.write(result)
 
-          print("Patched successfully without touching existing click listeners!")
+          print("Patched cleanly! injected ticks count =", injected)
           PYEOF
 
       - name: Build Debug APK
