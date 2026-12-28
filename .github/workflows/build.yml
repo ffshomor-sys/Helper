@@ -56,10 +56,6 @@ jobs:
                       gradle_roots.append((path, c))
 
           zips.sort(reverse=True)
-          print("Top ZIP files found in history:")
-          for sz, path, c in zips[:15]:
-              print(f"  {sz} bytes | {path} | commit {c}")
-
           if zips:
               best_sz, best_path, best_c = zips[0]
               print(f"\n>>> Restoring largest ZIP: {best_path} ({best_sz} bytes) from {best_c}")
@@ -68,7 +64,6 @@ jobs:
                   f.write(data)
           elif gradle_roots:
               best_path, best_c = gradle_roots[0]
-              print(f"\n>>> No ZIP found, archiving Gradle tree from {best_c}")
               subprocess.check_call(['git', 'archive', '-o', 'original.zip', best_c])
           else:
               print("ERROR: No ZIP or Gradle project found in git history!")
@@ -77,8 +72,6 @@ jobs:
 
           mkdir -p extracted
           unzip -o original.zip -d extracted
-          echo "=== Extracted structure ==="
-          find extracted -maxdepth 4 | head -n 50
 
       - name: Patch Kotlin code (Tick box + Browser 2FA fix)
         run: |
@@ -92,12 +85,12 @@ jobs:
                   break
 
           if not base:
-              print("ERROR: Kotlin source folder not found inside extracted project!")
+              print("ERROR: Kotlin source folder not found!")
               sys.exit(1)
 
           print("Kotlin source dir:", base)
 
-          browser_launcher_code = textwrap.dedent(r'''package com.example.insta2faoverlay
+          browser_launcher_code = """package com.example.insta2faoverlay
 
           import android.app.usage.UsageEvents
           import android.app.usage.UsageStatsManager
@@ -214,7 +207,7 @@ jobs:
                       return
                   }
 
-                  // 3. ডিফল্ট ব্রাউজারে খুলবে (Instagram অ্যাপে নয়)
+                  // 3. ডিফল্ট ব্রাউজারে খুলবে
                   val defaultBrowser = getDefaultBrowserPackage(context, installedBrowsers)
                   if (defaultBrowser != null && openUrlInPackage(context, defaultBrowser, url)) {
                       return
@@ -397,13 +390,13 @@ jobs:
                   }
               }
           }
-          ''').lstrip()
+          """.lstrip()
 
           with open(os.path.join(base, "BrowserLauncher.kt"), "w", encoding="utf-8") as f:
               f.write(browser_launcher_code)
 
-          # নতুন টপ-লেভেল হেল্পার ফাইল তৈরি (যাতে Unresolved reference না আসে)
-          helper_file_code = textwrap.dedent(r'''package com.example.insta2faoverlay
+          # নতুন টপ-লেভেল + এক্সটেনশন হেল্পার ফাইল (যাতে যেকোনো কল ফর্ম কাজ করে)
+          helper_file_code = """package com.example.insta2faoverlay
 
           import android.content.Context
           import android.content.res.ColorStateList
@@ -415,9 +408,19 @@ jobs:
           import android.widget.LinearLayout
           import android.widget.TextView
 
-          fun addBrowserRowWithTick(parent: ViewGroup, browser: AppConstants.BrowserTarget) {
-              val ctx: Context = parent.context
+          fun addBrowserRowWithTick(parent: Any?, browser: AppConstants.BrowserTarget) {
+              buildBrowserRowWithTick(parent, browser)
+          }
+
+          fun Any?.addBrowserRowWithTick(parent: Any?, browser: AppConstants.BrowserTarget) {
+              buildBrowserRowWithTick(parent, browser)
+          }
+
+          private fun buildBrowserRowWithTick(parent: Any?, browser: AppConstants.BrowserTarget) {
+              val container = parent as? ViewGroup ?: return
+              val ctx: Context = container.context
               val density = ctx.resources.displayMetrics.density
+
               val row = LinearLayout(ctx).apply {
                   orientation = LinearLayout.HORIZONTAL
                   gravity = Gravity.CENTER_VERTICAL
@@ -429,8 +432,9 @@ jobs:
                       bottomMargin = (5 * density).toInt()
                   }
               }
+
               val btn = TextView(ctx).apply {
-                  text = "🌐  ${browser.displayName}"
+                  text = "🌐  " + browser.displayName
                   textSize = 15f
                   setTextColor(Color.parseColor("#FFFFFF"))
                   gravity = Gravity.CENTER_VERTICAL
@@ -444,41 +448,42 @@ jobs:
                       BrowserLauncher.openInBrowser(ctx, browser)
                   }
               }
-              val tick = CheckBox(ctx).apply {
-                  isChecked = BrowserLauncher.isBrowserSelected(ctx, browser.packageName)
-                  buttonTintList = ColorStateList.valueOf(Color.parseColor("#4CAF50"))
-                  scaleX = 1.25f
-                  scaleY = 1.25f
-                  setPadding((8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt())
-                  setOnCheckedChangeListener { _, checked ->
-                      if (checked) {
-                          BrowserLauncher.setSelectedBrowser(ctx, browser.packageName)
-                          for (i in 0 until parent.childCount) {
-                              val child = parent.getChildAt(i)
-                              if (child is ViewGroup) {
-                                  for (j in 0 until child.childCount) {
-                                      val sub = child.getChildAt(j)
-                                      if (sub is CheckBox && sub !== this@apply) {
-                                          sub.isChecked = false
-                                      }
+
+              val tick = CheckBox(ctx)
+              tick.isChecked = BrowserLauncher.isBrowserSelected(ctx, browser.packageName)
+              tick.buttonTintList = ColorStateList.valueOf(Color.parseColor("#4CAF50"))
+              tick.scaleX = 1.25f
+              tick.scaleY = 1.25f
+              tick.setPadding((8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt())
+              tick.setOnCheckedChangeListener { _, checked ->
+                  if (checked) {
+                      BrowserLauncher.setSelectedBrowser(ctx, browser.packageName)
+                      for (i in 0 until container.childCount) {
+                          val child = container.getChildAt(i)
+                          if (child is ViewGroup) {
+                              for (j in 0 until child.childCount) {
+                                  val sub = child.getChildAt(j)
+                                  if (sub is CheckBox && sub !== tick) {
+                                      sub.isChecked = false
                                   }
                               }
                           }
-                      } else if (BrowserLauncher.isBrowserSelected(ctx, browser.packageName)) {
-                          BrowserLauncher.setSelectedBrowser(ctx, "")
                       }
+                  } else if (BrowserLauncher.isBrowserSelected(ctx, browser.packageName)) {
+                      BrowserLauncher.setSelectedBrowser(ctx, "")
                   }
               }
+
               row.addView(btn)
               row.addView(tick)
-              parent.addView(row)
+              container.addView(row)
           }
-          ''').lstrip()
+          """.lstrip()
 
           with open(os.path.join(base, "BrowserTickHelper.kt"), "w", encoding="utf-8") as f:
               f.write(helper_file_code)
 
-          # OverlayToolbarService.kt-এ শুধু ৪টি ব্রাউজার বাটনের কল পরিবর্তন করা
+          # OverlayToolbarService.kt-এ ৪টি ব্রাউজার বাটনের কল পরিবর্তন
           overlay_path = os.path.join(base, "OverlayToolbarService.kt")
           with open(overlay_path, "r", encoding="utf-8") as f:
               code = f.read()
@@ -486,7 +491,7 @@ jobs:
           patched = False
           new_code = code
 
-          # Strategy 1: forEach লুপ
+          # Strategy 1: forEach
           for match in list(re.finditer(r'([\w.]+)\s*\.forEach\s*\{\s*(\w+)?\s*->?', new_code)):
               list_expr = match.group(1)
               loop_var = match.group(2) or "it"
@@ -512,7 +517,7 @@ jobs:
                   patched = True
                   break
 
-          # Strategy 2: for (browser in list) লুপ
+          # Strategy 2: for (browser in list)
           if not patched:
               for match in re.finditer(r'for\s*\(\s*(\w+)\s+in\s+([\w.]+)\s*\)\s*\{', new_code):
                   loop_var = match.group(1)
@@ -538,7 +543,7 @@ jobs:
                       patched = True
                       break
 
-          # Strategy 3: সরাসরি ৪টি ব্রাউজারের আলাদা আলাদা কল
+          # Strategy 3: সরাসরি ৪টি কল
           if not patched:
               def repl_call(m):
                   fn, cont, arg = m.group(1), m.group(2), m.group(3)
