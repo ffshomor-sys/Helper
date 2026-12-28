@@ -9,8 +9,10 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
+      - name: Checkout full history
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up JDK
         uses: actions/setup-java@v5
@@ -21,52 +23,529 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Find and Extract ZIP
+      - name: Restore original working ZIP from Git history
         run: |
-          echo "Searching for ZIP files in the entire repo..."
-          ZIP_FILE=$(find . -name "*.zip" -type f -not -path '*/.git/*' | head -n 1)
+          # আসল ২৩.৩ KB ভ্যালিড জিপটি Git ইতিহাস থেকে খুঁজে বের করা
+          COMMIT=$(git log --all --format=%H -- InstaFAOverlay.zip | while read c; do
+            SIZE=$(git cat-file -s "$c:InstaFAOverlay.zip" 2>/dev/null || echo 0)
+            if [ "$SIZE" -gt 15000 ]; then
+              echo "$c"
+              break
+            fi
+          done)
           
-          if [ -z "$ZIP_FILE" ]; then
-            echo "No ZIP file found! Listing all files in repo:"
-            find . -maxdepth 5 -type f -not -path '*/.git/*'
-            exit 1
+          if [ -z "$COMMIT" ]; then
+            COMMIT="5c32de3"
           fi
           
-          echo "Found ZIP: $ZIP_FILE"
+          echo "Restoring InstaFAOverlay.zip from commit: $COMMIT"
+          git show "$COMMIT:InstaFAOverlay.zip" > original.zip
+          ls -lh original.zip
+          
           mkdir -p extracted
-          unzip -o "$ZIP_FILE" -d extracted
-          echo "Extraction complete. Contents:"
-          find extracted -maxdepth 3 -type f | head -n 30
+          unzip -o original.zip -d extracted
+          echo "Extracted files:"
+          find extracted -maxdepth 3 -name "*.gradle*" -o -name "gradlew"
+
+      - name: Patch Kotlin code (Tick box + Browser 2FA fix)
+        run: |
+          python3 - << 'PYEOF'
+          import os, re, sys
+
+          # ১. সোর্স ফোল্ডার খুঁজে বের করা
+          base = None
+          for root, dirs, files in os.walk("extracted"):
+              if "BrowserLauncher.kt" in files and "OverlayToolbarService.kt" in files:
+                  base = root
+                  break
+          if not base:
+              print("ERROR: Kotlin source folder not found!")
+              sys.exit(1)
+          print("Found Kotlin source dir:", base)
+
+          # ২. নতুন BrowserLauncher.kt লেখা (টিক করা ব্রাউজার মনে রাখবে)
+          browser_launcher_code = r'''package com.example.insta2faoverlay
+
+          import android.app.usage.UsageEvents
+          import android.app.usage.UsageStatsManager
+          import android.content.ActivityNotFoundException
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.content.pm.ResolveInfo
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Handler
+          import android.os.Looper
+          import android.widget.Toast
+
+          object BrowserLauncher {
+
+              private const val PREFS_NAME = "insta2fa_browser_prefs"
+              private const val KEY_SELECTED_PACKAGE = "selected_browser_package"
+              private val mainHandler = Handler(Looper.getMainLooper())
+
+              fun setSelectedBrowser(context: Context, packageName: String) {
+                  context.applicationContext
+                      .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                      .edit()
+                      .putString(KEY_SELECTED_PACKAGE, packageName)
+                      .apply()
+              }
+
+              fun getSelectedBrowser(context: Context): String? {
+                  val pkg = context.applicationContext
+                      .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                      .getString(KEY_SELECTED_PACKAGE, null)
+                  return if (!pkg.isNullOrEmpty()) pkg else null
+              }
+
+              fun isBrowserSelected(context: Context, packageName: String): Boolean {
+                  return getSelectedBrowser(context) == packageName
+              }
+
+              fun isAppInstalled(context: Context, packageName: String): Boolean {
+                  return try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                          context.packageManager.getPackageInfo(
+                              packageName,
+                              PackageManager.PackageInfoFlags.of(0)
+                          )
+                      } else {
+                          @Suppress("DEPRECATION")
+                          context.packageManager.getPackageInfo(packageName, 0)
+                      }
+                      true
+                  } catch (_: PackageManager.NameNotFoundException) {
+                      false
+                  }
+              }
+
+              fun openInBrowser(
+                  context: Context,
+                  browser: AppConstants.BrowserTarget,
+                  url: String = AppConstants.INSTAGRAM_2FA_URL
+              ) {
+                  if (!isAppInstalled(context, browser.packageName)) {
+                      showToast(
+                          context,
+                          context.getString(R.string.browser_not_installed, browser.displayName)
+                      )
+                      return
+                  }
+
+                  val safeUrl = if (url.startsWith("http://") || url.startsWith("https://")) {
+                      url
+                  } else {
+                      "https://www.instagram.com/accounts/two_factor_authentication/"
+                  }
+
+                  val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).apply {
+                      setPackage(browser.packageName)
+                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  }
+
+                  try {
+                      context.startActivity(intent)
+                  } catch (_: ActivityNotFoundException) {
+                      showToast(
+                          context,
+                          context.getString(R.string.browser_open_failed, browser.displayName)
+                      )
+                  } catch (_: SecurityException) {
+                      showToast(
+                          context,
+                          context.getString(R.string.browser_open_failed, browser.displayName)
+                      )
+                  }
+              }
+
+              fun openInstagram2FASettings(context: Context) {
+                  val rawUrl = AppConstants.INSTAGRAM_2FA_URL
+                  val url = if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) {
+                      rawUrl
+                  } else {
+                      "https://www.instagram.com/accounts/two_factor_authentication/"
+                  }
+
+                  // ১. ওভারলে থেকে টিক দেওয়া ব্রাউজার থাকলে সরাসরি সেখানেই খোলা
+                  val selectedPkg = getSelectedBrowser(context)
+                  if (selectedPkg != null && openUrlInPackage(context, selectedPkg, url)) {
+                      return
+                  }
+
+                  // ২. টিক না দেওয়া থাকলে বর্তমানে ওপেন থাকা ব্রাউজার খোঁজা
+                  val installedBrowsers = getInstalledBrowserPackages(context)
+                  val currentBrowser = findCurrentBrowserPackage(context, installedBrowsers)
+                  if (currentBrowser != null && openUrlInPackage(context, currentBrowser, url)) {
+                      return
+                  }
+
+                  // ৩. ডিফল্ট ব্রাউজারে খোলা (Instagram অ্যাপে নয়)
+                  val defaultBrowser = getDefaultBrowserPackage(context, installedBrowsers)
+                  if (defaultBrowser != null && openUrlInPackage(context, defaultBrowser, url)) {
+                      return
+                  }
+
+                  // ৪. অন্য যেকোনো ইনস্টল করা ব্রাউজারে খোলা
+                  for (pkg in installedBrowsers) {
+                      if (openUrlInPackage(context, pkg, url)) {
+                          return
+                      }
+                  }
+
+                  showToast(context, context.getString(R.string.no_browser_available))
+              }
+
+              private fun openUrlInPackage(context: Context, packageName: String, url: String): Boolean {
+                  if (!isAppInstalled(context, packageName)) return false
+                  val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                      setPackage(packageName)
+                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  }
+                  return try {
+                      context.startActivity(intent)
+                      true
+                  } catch (_: ActivityNotFoundException) {
+                      false
+                  } catch (_: SecurityException) {
+                      false
+                  }
+              }
+
+              private fun getInstalledBrowserPackages(context: Context): Set<String> {
+                  val browserPackages = mutableSetOf<String>()
+                  val pm = context.packageManager
+                  val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com")).apply {
+                      addCategory(Intent.CATEGORY_BROWSABLE)
+                  }
+
+                  val resolveInfos: List<ResolveInfo> = try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                          pm.queryIntentActivities(
+                              intent,
+                              PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong())
+                          )
+                      } else {
+                          @Suppress("DEPRECATION")
+                          pm.queryIntentActivities(intent, PackageManager.MATCH_ALL)
+                      }
+                  } catch (_: Exception) {
+                      emptyList()
+                  }
+
+                  for (info in resolveInfos) {
+                      val pkg = info.activityInfo?.packageName ?: continue
+                      if (pkg != context.packageName && pkg != "com.instagram.android") {
+                          browserPackages.add(pkg)
+                      }
+                  }
+
+                  val knownBrowsers = listOf(
+                      "com.android.chrome",
+                      "com.chrome.beta",
+                      "com.chrome.dev",
+                      "com.chrome.canary",
+                      "org.mozilla.firefox",
+                      "org.mozilla.firefox_beta",
+                      "org.mozilla.focus",
+                      "org.mozilla.klar",
+                      "com.sec.android.app.sbrowser",
+                      "com.sec.android.app.sbrowser.beta",
+                      "com.brave.browser",
+                      "com.opera.browser",
+                      "com.opera.mini.native",
+                      "com.opera.gx",
+                      "com.microsoft.emmx",
+                      "com.kiwi.browser",
+                      "com.duckduckgo.mobile.android",
+                      "com.vivaldi.browser",
+                      "com.yandex.browser",
+                      "com.ecosia.android",
+                      "com.mi.globalbrowser",
+                      "com.heytap.browser",
+                      "com.coloros.browser",
+                      "com.vivo.browser",
+                      "com.huawei.browser",
+                      "com.UCMobile.intl",
+                      "com.uc.browser.en",
+                      "org.quetta.browser",
+                      "com.quetta.browser"
+                  )
+
+                  for (pkg in knownBrowsers) {
+                      if (pkg != context.packageName && isAppInstalled(context, pkg)) {
+                          browserPackages.add(pkg)
+                      }
+                  }
+
+                  return browserPackages
+              }
+
+              private fun findCurrentBrowserPackage(
+                  context: Context,
+                  installedBrowsers: Set<String>
+              ): String? {
+                  if (installedBrowsers.isEmpty()) return null
+                  val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
+                      ?: return null
+                  val now = System.currentTimeMillis()
+                  try {
+                      val events = usm.queryEvents(now - 120_000L, now)
+                      var latestBrowserPkg: String? = null
+                      var latestTime = 0L
+                      val event = UsageEvents.Event()
+                      while (events.hasNextEvent()) {
+                          events.getNextEvent(event)
+                          val pkg = event.packageName ?: continue
+                          if (pkg in installedBrowsers) {
+                              val type = event.eventType
+                              val isForeground =
+                                  type == UsageEvents.Event.MOVE_TO_FOREGROUND ||
+                                  (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                                      type == UsageEvents.Event.ACTIVITY_RESUMED)
+                              if (isForeground && event.timeStamp >= latestTime) {
+                                  latestTime = event.timeStamp
+                                  latestBrowserPkg = pkg
+                              }
+                          }
+                      }
+                      if (latestBrowserPkg != null) return latestBrowserPkg
+                  } catch (_: Exception) {}
+                  try {
+                      val stats = usm.queryUsageStats(
+                          UsageStatsManager.INTERVAL_DAILY,
+                          now - 24 * 60 * 60 * 1000L,
+                          now
+                      )
+                      if (!stats.isNullOrEmpty()) {
+                          var recentBrowser: String? = null
+                          var maxLastUsed = -1L
+                          for (stat in stats) {
+                              val pkg = stat.packageName ?: continue
+                              if (pkg in installedBrowsers && stat.lastTimeUsed > maxLastUsed) {
+                                  maxLastUsed = stat.lastTimeUsed
+                                  recentBrowser = pkg
+                              }
+                          }
+                          if (recentBrowser != null && maxLastUsed > 0L) return recentBrowser
+                      }
+                  } catch (_: Exception) {}
+                  return null
+              }
+
+              private fun getDefaultBrowserPackage(
+                  context: Context,
+                  installedBrowsers: Set<String>
+              ): String? {
+                  val testIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com")).apply {
+                      addCategory(Intent.CATEGORY_BROWSABLE)
+                  }
+                  val resolved = try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                          context.packageManager.resolveActivity(
+                              testIntent,
+                              PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
+                          )
+                      } else {
+                          @Suppress("DEPRECATION")
+                          context.packageManager.resolveActivity(testIntent, PackageManager.MATCH_DEFAULT_ONLY)
+                      }
+                  } catch (_: Exception) {
+                      null
+                  }
+                  val pkg = resolved?.activityInfo?.packageName
+                  return if (pkg != null && pkg in installedBrowsers) pkg else null
+              }
+
+              private fun showToast(context: Context, message: String) {
+                  mainHandler.post {
+                      Toast.makeText(context.applicationContext, message, Toast.LENGTH_LONG).show()
+                  }
+              }
+          }
+          '''
+
+          with open(os.path.join(base, "BrowserLauncher.kt"), "w", encoding="utf-8") as f:
+              f.write(browser_launcher_code)
+
+          # ৩. OverlayToolbarService.kt-এ চারটি ব্রাউজারের পাশে টিক বক্স বসানো
+          overlay_path = os.path.join(base, "OverlayToolbarService.kt")
+          with open(overlay_path, "r", encoding="utf-8") as f:
+              code = f.read()
+
+          # প্রয়োজনীয় import যোগ করা
+          needed_imports = [
+              "import android.content.res.ColorStateList",
+              "import android.graphics.Color",
+              "import android.graphics.drawable.GradientDrawable",
+              "import android.view.Gravity",
+              "import android.view.ViewGroup",
+              "import android.widget.CheckBox"
+          ]
+          for imp in needed_imports:
+              if imp not in code:
+                  code = re.sub(r'(package\s+[\w.]+\s*\n)', r'\1\n' + imp + '\n', code, count=1)
+
+          # হেল্পার ফাংশন (টিক বক্সসহ ব্রাউজার বাটন তৈরি করে)
+          tick_helper = r'''
+              private fun addBrowserRowWithTick(parent: ViewGroup, browser: AppConstants.BrowserTarget) {
+                  val density = resources.displayMetrics.density
+                  val row = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      layoutParams = ViewGroup.MarginLayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+                      ).apply {
+                          topMargin = (5 * density).toInt()
+                          bottomMargin = (5 * density).toInt()
+                      }
+                  }
+                  val btn = TextView(this).apply {
+                      text = "🌐  ${browser.displayName}"
+                      textSize = 15f
+                      setTextColor(Color.parseColor("#FFFFFF"))
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding((16 * density).toInt(), (12 * density).toInt(), (16 * density).toInt(), (12 * density).toInt())
+                      background = GradientDrawable().apply {
+                          setColor(Color.parseColor("#2D2D35"))
+                          cornerRadius = 14 * density
+                      }
+                      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                      setOnClickListener {
+                          BrowserLauncher.openInBrowser(this@OverlayToolbarService, browser)
+                      }
+                  }
+                  val tick = CheckBox(this).apply {
+                      isChecked = BrowserLauncher.isBrowserSelected(this@OverlayToolbarService, browser.packageName)
+                      buttonTintList = ColorStateList.valueOf(Color.parseColor("#4CAF50"))
+                      scaleX = 1.25f
+                      scaleY = 1.25f
+                      setPadding((8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt())
+                      setOnCheckedChangeListener { _, checked ->
+                          if (checked) {
+                              BrowserLauncher.setSelectedBrowser(this@OverlayToolbarService, browser.packageName)
+                          } else if (BrowserLauncher.isBrowserSelected(this@OverlayToolbarService, browser.packageName)) {
+                              BrowserLauncher.setSelectedBrowser(this@OverlayToolbarService, "")
+                          }
+                      }
+                  }
+                  row.addView(btn)
+                  row.addView(tick)
+                  parent.addView(row)
+              }
+          '''
+
+          # ব্রাউজার লুপ বা কল খুঁজে বের করে টিক বক্সসহ রো দিয়ে রিপ্লেস করা
+          patched = False
+
+          # কেস ১: forEach বা for লুপ
+          for match in list(re.finditer(r'(AppConstants\.[\w.]+|BROWSER_TARGETS|browserTargets|browsers)\s*\.forEach\s*\{\s*(\w+)?\s*->?', code)):
+              list_expr = match.group(1)
+              loop_var = match.group(2) or "it"
+              start = match.start()
+              brace_start = code.find('{', start)
+              depth = 0
+              end = brace_start
+              for i in range(brace_start, len(code)):
+                  if code[i] == '{':
+                      depth += 1
+                  elif code[i] == '}':
+                      depth -= 1
+                      if depth == 0:
+                          end = i + 1
+                          break
+              block = code[start:end]
+              if "openInBrowser" in block:
+                  m_cont = re.search(r'(\w+)\.addView\(', block)
+                  container = m_cont.group(1) if m_cont else "menuContainer"
+                  if not m_cont:
+                      m_call = re.search(r'(\w+)\s*\([^)]*\)\s*\{', block)
+                      if m_call:
+                          helper_name = m_call.group(1)
+                          m_fun = re.search(r'fun\s+' + helper_name + r'\s*\([^)]*\)[^{]*\{', code)
+                          if m_fun:
+                              f_start = m_fun.end() - 1
+                              f_depth = 0
+                              f_end = f_start
+                              for i in range(f_start, len(code)):
+                                  if code[i] == '{': f_depth += 1
+                                  elif code[i] == '}':
+                                      f_depth -= 1
+                                      if f_depth == 0:
+                                          f_end = i + 1
+                                          break
+                              f_body = code[f_start:f_end]
+                              m_c2 = re.search(r'(\w+)\.addView\(', f_body)
+                              if m_c2:
+                                  container = m_c2.group(1)
+                  replacement = f"{list_expr}.forEach {{ {loop_var} ->\n    addBrowserRowWithTick({container}, {loop_var})\n}}"
+                  code = code[:start] + replacement + code[end:]
+                  patched = True
+                  break
+
+          # কেস ২: সাধারণ for লুপ
+          if not patched:
+              for match in re.finditer(r'for\s*\(\s*(\w+)\s+in\s+([\w.]+)\s*\)\s*\{', code):
+                  loop_var = match.group(1)
+                  list_expr = match.group(2)
+                  start = match.start()
+                  brace_start = match.end() - 1
+                  depth = 0
+                  end = brace_start
+                  for i in range(brace_start, len(code)):
+                      if code[i] == '{': depth += 1
+                      elif code[i] == '}':
+                          depth -= 1
+                          if depth == 0:
+                              end = i + 1
+                              break
+                  block = code[start:end]
+                  if "openInBrowser" in block:
+                      m_cont = re.search(r'(\w+)\.addView\(', block)
+                      container = m_cont.group(1) if m_cont else "menuContainer"
+                      replacement = f"{list_expr}.forEach {{ {loop_var} ->\n    addBrowserRowWithTick({container}, {loop_var})\n}}"
+                      code = code[:start] + replacement + code[end:]
+                      patched = True
+                      break
+
+          # কেস ৩: সরাসরি ৪টি আলাদা openInBrowser কল থাকলে
+          if not patched:
+              def repl_explicit(m):
+                  arg = m.group(1).strip()
+                  return f"addBrowserRowWithTick(menuContainer, {arg})"
+              new_code = re.sub(
+                  r'\w+\s*\([^)]*\)\s*\{\s*BrowserLauncher\.openInBrowser\([^,]+,\s*([^)]+)\)\s*\}',
+                  repl_explicit,
+                  code
+              )
+              if new_code != code:
+                  code = new_code
+                  patched = True
+
+          # ফাইলের শেষে হেল্পার ফাংশন যোগ করা
+          last_brace = code.rfind('}')
+          code = code[:last_brace] + "\n" + tick_helper + "\n" + code[last_brace:]
+
+          with open(overlay_path, "w", encoding="utf-8") as f:
+              f.write(code)
+
+          print("Patched OverlayToolbarService.kt successfully! patched =", patched)
+          PYEOF
 
       - name: Build Debug APK
         run: |
-          echo "Searching for gradlew or settings.gradle..."
           GRADLEW=$(find extracted -name "gradlew" -type f | head -n 1)
-          SETTINGS=$(find extracted -name "settings.gradle" -o -name "settings.gradle.kts" | head -n 1)
-          
-          if [ -n "$GRADLEW" ]; then
-            PROJECT_DIR=$(dirname "$GRADLEW")
-          elif [ -n "$SETTINGS" ]; then
-            PROJECT_DIR=$(dirname "$SETTINGS")
-          else
-            echo "ERROR: No Gradle project found inside the ZIP."
-            echo "Extracted files:"
-            find extracted -maxdepth 5 -type f
+          if [ -z "$GRADLEW" ]; then
+            echo "ERROR: gradlew not found"
             exit 1
           fi
-          
-          echo "Project directory: $PROJECT_DIR"
+          PROJECT_DIR=$(dirname "$GRADLEW")
+          echo "Building in: $PROJECT_DIR"
           cd "$PROJECT_DIR"
-          
-          if [ -f "gradlew" ]; then
-            chmod +x ./gradlew
-            ./gradlew assembleDebug
-          else
-            gradle assembleDebug
-          fi
-          
-          echo "APK files generated:"
-          find . -name "*.apk" -type f
+          chmod +x ./gradlew
+          ./gradlew assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
