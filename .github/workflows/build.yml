@@ -216,32 +216,30 @@ jobs:
 
                   val selectedPkg = getSelectedBrowser(context)
                   if (selectedPkg != null) {
-                      if (!openUrlInPackage(context, selectedPkg, url)) {
-                          showToast(context, context.getString(R.string.browser_not_installed, selectedPkg))
+                      if (!openUrlInPackage(context, selectedPkg, url, true)) {
+                          showToast(context, "Could not open in $selectedPkg")
                       }
                       return
                   }
 
                   val instagramPkg = "com.instagram.android"
-                  if (isAppInstalled(context, instagramPkg)) {
-                      if (openUrlInPackage(context, instagramPkg, url)) {
-                          return
-                      }
+                  if (openUrlInPackage(context, instagramPkg, url, false)) {
+                      return
                   }
 
                   val installedBrowsers = getInstalledBrowserPackages(context)
                   val currentBrowser = findCurrentBrowserPackage(context, installedBrowsers)
-                  if (currentBrowser != null && openUrlInPackage(context, currentBrowser, url)) {
+                  if (currentBrowser != null && openUrlInPackage(context, currentBrowser, url, true)) {
                       return
                   }
 
                   val defaultBrowser = getDefaultBrowserPackage(context, installedBrowsers)
-                  if (defaultBrowser != null && openUrlInPackage(context, defaultBrowser, url)) {
+                  if (defaultBrowser != null && openUrlInPackage(context, defaultBrowser, url, true)) {
                       return
                   }
 
                   for (pkg in installedBrowsers) {
-                      if (openUrlInPackage(context, pkg, url)) {
+                      if (openUrlInPackage(context, pkg, url, true)) {
                           return
                       }
                   }
@@ -249,11 +247,18 @@ jobs:
                   showToast(context, context.getString(R.string.no_browser_available))
               }
 
-              private fun openUrlInPackage(context: Context, packageName: String, url: String): Boolean {
-                  if (!isAppInstalled(context, packageName)) return false
+              private fun openUrlInPackage(
+                  context: Context,
+                  packageName: String,
+                  url: String,
+                  isBrowser: Boolean = true
+              ): Boolean {
                   val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                      if (isBrowser) {
+                          addCategory(Intent.CATEGORY_BROWSABLE)
+                      }
                       setPackage(packageName)
-                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                   }
                   return try {
                       context.startActivity(intent)
@@ -261,6 +266,8 @@ jobs:
                   } catch (_: ActivityNotFoundException) {
                       false
                   } catch (_: SecurityException) {
+                      false
+                  } catch (_: Exception) {
                       false
                   }
               }
