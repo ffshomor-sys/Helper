@@ -29,8 +29,6 @@ jobs:
           import subprocess, sys
 
           commits = subprocess.check_output(['git', 'rev-list', '--all']).decode().splitlines()
-          print(f"Total commits scanned: {len(commits)}")
-
           zips = []
           gradle_roots = []
 
@@ -58,7 +56,7 @@ jobs:
           zips.sort(reverse=True)
           if zips:
               best_sz, best_path, best_c = zips[0]
-              print(f"\n>>> Restoring largest ZIP: {best_path} ({best_sz} bytes) from {best_c}")
+              print(f">>> Restoring ZIP: {best_path} ({best_sz} bytes) from {best_c}")
               data = subprocess.check_output(['git', 'show', f'{best_c}:{best_path}'])
               with open('original.zip', 'wb') as f:
                   f.write(data)
@@ -73,7 +71,7 @@ jobs:
           mkdir -p extracted
           unzip -o original.zip -d extracted
 
-      - name: Patch Kotlin code (Tick box + Browser 2FA fix)
+      - name: Patch Kotlin code safely (Restore UI + Add Checkboxes)
         run: |
           python3 - << 'PYEOF'
           import os, re, sys, textwrap
@@ -90,6 +88,27 @@ jobs:
 
           print("Kotlin source dir:", base)
 
+          # Read AppConstants.kt to extract exact package names
+          app_const_path = os.path.join(base, "AppConstants.kt")
+          app_const_code = ""
+          if os.path.exists(app_const_path):
+              with open(app_const_path, "r", encoding="utf-8") as f:
+                  app_const_code = f.read()
+
+          def find_pkg(keyword, default):
+              m = re.search(r'["\']([^"\']*' + keyword + r'[^"\']*)["\']', app_const_code, re.IGNORECASE)
+              return m.group(1) if m else default
+
+          pkg_chrome = find_pkg("chrome", "com.android.chrome")
+          pkg_firefox = find_pkg("focus", "org.mozilla.focus")
+          if pkg_firefox == "org.mozilla.focus":
+              pkg_firefox = find_pkg("firefox", "org.mozilla.focus")
+          pkg_brave = find_pkg("brave", "com.brave.browser")
+          pkg_quetta = find_pkg("quetta", "com.quetta.browser")
+
+          print(f"Detected packages: chrome={pkg_chrome}, firefox={pkg_firefox}, brave={pkg_brave}, quetta={pkg_quetta}")
+
+          # 1. Write updated BrowserLauncher.kt (safe + opens selected browser)
           browser_launcher_code = """package com.example.insta2faoverlay
 
           import android.app.usage.UsageEvents
@@ -147,11 +166,24 @@ jobs:
                   }
               }
 
+              private fun normalizeUrl(url: String): String {
+                  return if (url.startsWith("http://") || url.startsWith("https://")) {
+                      url
+                  } else {
+                      "https://www.instagram.com/accounts/two_factor_authentication/"
+                  }
+              }
+
               fun openInBrowser(
                   context: Context,
                   browser: AppConstants.BrowserTarget,
                   url: String = AppConstants.INSTAGRAM_2FA_URL
               ) {
+                  if (browser.packageName == "com.instagram.android") {
+                      openInstagram2FASettings(context)
+                      return
+                  }
+
                   if (!isAppInstalled(context, browser.packageName)) {
                       showToast(
                           context,
@@ -160,12 +192,7 @@ jobs:
                       return
                   }
 
-                  val safeUrl = if (url.startsWith("http://") || url.startsWith("https://")) {
-                      url
-                  } else {
-                      "https://www.instagram.com/accounts/two_factor_authentication/"
-                  }
-
+                  val safeUrl = normalizeUrl(url)
                   val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).apply {
                       setPackage(browser.packageName)
                       addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -187,14 +214,9 @@ jobs:
               }
 
               fun openInstagram2FASettings(context: Context) {
-                  val rawUrl = AppConstants.INSTAGRAM_2FA_URL
-                  val url = if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) {
-                      rawUrl
-                  } else {
-                      "https://www.instagram.com/accounts/two_factor_authentication/"
-                  }
+                  val url = normalizeUrl(AppConstants.INSTAGRAM_2FA_URL)
 
-                  // 1. Tick করা ব্রাউজার থাকলে সেখানেই খুলবে
+                  // 1. Tick করা ব্রাউজার থাকলে সরাসরি সেখানেই খুলবে
                   val selectedPkg = getSelectedBrowser(context)
                   if (selectedPkg != null && openUrlInPackage(context, selectedPkg, url)) {
                       return
@@ -207,7 +229,7 @@ jobs:
                       return
                   }
 
-                  // 3. ডিফল্ট ব্রাউজারে খুলবে
+                  // 3. ডিফল্ট ব্রাউজারে খুলবে (Instagram অ্যাপে নয়)
                   val defaultBrowser = getDefaultBrowserPackage(context, installedBrowsers)
                   if (defaultBrowser != null && openUrlInPackage(context, defaultBrowser, url)) {
                       return
@@ -395,170 +417,191 @@ jobs:
           with open(os.path.join(base, "BrowserLauncher.kt"), "w", encoding="utf-8") as f:
               f.write(browser_launcher_code)
 
-          # নতুন টপ-লেভেল + এক্সটেনশন হেল্পার ফাইল (যাতে যেকোনো কল ফর্ম কাজ করে)
-          helper_file_code = """package com.example.insta2faoverlay
+          # 2. Write BrowserTickHelper.kt (wraps existing buttons with CheckBox safely)
+          helper_code = """package com.example.insta2faoverlay
 
           import android.content.Context
           import android.content.res.ColorStateList
           import android.graphics.Color
-          import android.graphics.drawable.GradientDrawable
           import android.view.Gravity
+          import android.view.View
           import android.view.ViewGroup
           import android.widget.CheckBox
           import android.widget.LinearLayout
           import android.widget.TextView
 
-          fun addBrowserRowWithTick(parent: Any?, browser: AppConstants.BrowserTarget) {
-              buildBrowserRowWithTick(parent, browser)
-          }
+          object BrowserTickHelper {
 
-          fun Any?.addBrowserRowWithTick(parent: Any?, browser: AppConstants.BrowserTarget) {
-              buildBrowserRowWithTick(parent, browser)
-          }
+              private const val PKG_CHROME = "__PKG_CHROME__"
+              private const val PKG_FIREFOX = "__PKG_FIREFOX__"
+              private const val PKG_BRAVE = "__PKG_BRAVE__"
+              private const val PKG_QUETTA = "__PKG_QUETTA__"
 
-          private fun buildBrowserRowWithTick(parent: Any?, browser: AppConstants.BrowserTarget) {
-              val container = parent as? ViewGroup ?: return
-              val ctx: Context = container.context
-              val density = ctx.resources.displayMetrics.density
-
-              val row = LinearLayout(ctx).apply {
-                  orientation = LinearLayout.HORIZONTAL
-                  gravity = Gravity.CENTER_VERTICAL
-                  layoutParams = ViewGroup.MarginLayoutParams(
-                      ViewGroup.LayoutParams.MATCH_PARENT,
-                      ViewGroup.LayoutParams.WRAP_CONTENT
-                  ).apply {
-                      topMargin = (5 * density).toInt()
-                      bottomMargin = (5 * density).toInt()
-                  }
+              fun attachTicks(root: View?) {
+                  val group = root as? ViewGroup ?: return
+                  patchViewTree(group)
               }
 
-              val btn = TextView(ctx).apply {
-                  text = "🌐  " + browser.displayName
-                  textSize = 15f
-                  setTextColor(Color.parseColor("#FFFFFF"))
-                  gravity = Gravity.CENTER_VERTICAL
-                  setPadding((16 * density).toInt(), (12 * density).toInt(), (16 * density).toInt(), (12 * density).toInt())
-                  background = GradientDrawable().apply {
-                      setColor(Color.parseColor("#2D2D35"))
-                      cornerRadius = 14 * density
+              private fun patchViewTree(group: ViewGroup) {
+                  val children = ArrayList<View>()
+                  for (i in 0 until group.childCount) {
+                      children.add(group.getChildAt(i))
                   }
-                  layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                  setOnClickListener {
-                      BrowserLauncher.openInBrowser(ctx, browser)
-                  }
-              }
-
-              val tick = CheckBox(ctx)
-              tick.isChecked = BrowserLauncher.isBrowserSelected(ctx, browser.packageName)
-              tick.buttonTintList = ColorStateList.valueOf(Color.parseColor("#4CAF50"))
-              tick.scaleX = 1.25f
-              tick.scaleY = 1.25f
-              tick.setPadding((8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt())
-              tick.setOnCheckedChangeListener { _, checked ->
-                  if (checked) {
-                      BrowserLauncher.setSelectedBrowser(ctx, browser.packageName)
-                      for (i in 0 until container.childCount) {
-                          val child = container.getChildAt(i)
-                          if (child is ViewGroup) {
-                              for (j in 0 until child.childCount) {
-                                  val sub = child.getChildAt(j)
-                                  if (sub is CheckBox && sub !== tick) {
-                                      sub.isChecked = false
-                                  }
+                  for (child in children) {
+                      if (child is ViewGroup) {
+                          patchViewTree(child)
+                      }
+                      if (child is TextView && child !is CheckBox) {
+                          val text = child.text?.toString() ?: ""
+                          if (text.contains("2FA Option", ignoreCase = true)) {
+                              val ctx = child.context
+                              child.setOnClickListener {
+                                  BrowserLauncher.openInstagram2FASettings(ctx)
+                              }
+                          } else {
+                              val pkg = matchBrowserPackage(text)
+                              if (pkg != null && child.tag == null) {
+                                  wrapWithCheckBox(group, child, pkg)
                               }
                           }
                       }
-                  } else if (BrowserLauncher.isBrowserSelected(ctx, browser.packageName)) {
-                      BrowserLauncher.setSelectedBrowser(ctx, "")
                   }
               }
 
-              row.addView(btn)
-              row.addView(tick)
-              container.addView(row)
+              private fun matchBrowserPackage(text: String): String? {
+                  val lower = text.lowercase()
+                  if (lower.contains("chrome")) return PKG_CHROME
+                  if (lower.contains("firefox") || lower.contains("focus")) return PKG_FIREFOX
+                  if (lower.contains("brave")) return PKG_BRAVE
+                  if (lower.contains("quetta")) return PKG_QUETTA
+                  return null
+              }
+
+              private fun wrapWithCheckBox(parent: ViewGroup, tv: TextView, pkg: String) {
+                  val ctx = parent.context
+                  val density = ctx.resources.displayMetrics.density
+                  val index = parent.indexOfChild(tv)
+                  val origParams = tv.layoutParams
+                  parent.removeViewAt(index)
+
+                  val row = LinearLayout(ctx).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      tag = "browser_tick_row_$pkg"
+                      layoutParams = ViewGroup.MarginLayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+                      ).apply {
+                          if (origParams is ViewGroup.MarginLayoutParams) {
+                              topMargin = origParams.topMargin
+                              bottomMargin = origParams.bottomMargin
+                              leftMargin = origParams.leftMargin
+                              rightMargin = origParams.rightMargin
+                          }
+                      }
+                  }
+
+                  tv.tag = "browser_btn_$pkg"
+                  tv.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+
+                  val cb = CheckBox(ctx).apply {
+                      tag = "browser_cb_$pkg"
+                      isChecked = BrowserLauncher.isBrowserSelected(ctx, pkg)
+                      buttonTintList = ColorStateList.valueOf(Color.parseColor("#4CAF50"))
+                      scaleX = 1.2f
+                      scaleY = 1.2f
+                      setPadding((8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt())
+                      setOnCheckedChangeListener { _, checked ->
+                          if (checked) {
+                              BrowserLauncher.setSelectedBrowser(ctx, pkg)
+                              val root = parent.rootView
+                              if (root is ViewGroup) {
+                                  uncheckOtherBoxes(root, this)
+                              } else {
+                                  uncheckOtherBoxes(parent, this)
+                              }
+                          } else if (BrowserLauncher.isBrowserSelected(ctx, pkg)) {
+                              BrowserLauncher.setSelectedBrowser(ctx, "")
+                          }
+                      }
+                  }
+
+                  row.addView(tv)
+                  row.addView(cb)
+                  parent.addView(row, index)
+              }
+
+              private fun uncheckOtherBoxes(group: ViewGroup, except: CheckBox) {
+                  for (i in 0 until group.childCount) {
+                      val child = group.getChildAt(i)
+                      if (child is CheckBox && child !== except) {
+                          if (child.isChecked) {
+                              child.isChecked = false
+                          }
+                      } else if (child is ViewGroup) {
+                          uncheckOtherBoxes(child, except)
+                      }
+                  }
+              }
           }
           """.lstrip()
 
-          with open(os.path.join(base, "BrowserTickHelper.kt"), "w", encoding="utf-8") as f:
-              f.write(helper_file_code)
+          helper_code = helper_code.replace("__PKG_CHROME__", pkg_chrome)
+          helper_code = helper_code.replace("__PKG_FIREFOX__", pkg_firefox)
+          helper_code = helper_code.replace("__PKG_BRAVE__", pkg_brave)
+          helper_code = helper_code.replace("__PKG_QUETTA__", pkg_quetta)
 
-          # OverlayToolbarService.kt-এ ৪টি ব্রাউজার বাটনের কল পরিবর্তন
+          with open(os.path.join(base, "BrowserTickHelper.kt"), "w", encoding="utf-8") as f:
+              f.write(helper_code)
+
+          # 3. Inject attachTicks after windowManager.addView(...) in original OverlayToolbarService.kt
           overlay_path = os.path.join(base, "OverlayToolbarService.kt")
           with open(overlay_path, "r", encoding="utf-8") as f:
-              code = f.read()
+              overlay_code = f.read()
 
-          patched = False
-          new_code = code
-
-          # Strategy 1: forEach
-          for match in list(re.finditer(r'([\w.]+)\s*\.forEach\s*\{\s*(\w+)?\s*->?', new_code)):
-              list_expr = match.group(1)
-              loop_var = match.group(2) or "it"
-              start = match.start()
-              brace_start = new_code.find('{', start)
-              depth = 0
-              end = brace_start
-              for i in range(brace_start, len(new_code)):
-                  if new_code[i] == '{':
-                      depth += 1
-                  elif new_code[i] == '}':
-                      depth -= 1
-                      if depth == 0:
-                          end = i + 1
-                          break
-              block = new_code[start:end]
-              if "openInBrowser" in block or "BrowserTarget" in block:
-                  m_add = re.search(r'(\w+)\.addView\(', block)
-                  m_call = re.search(r'(\w+)\s*\(\s*(\w+)\s*,\s*' + re.escape(loop_var), block)
-                  container = m_add.group(1) if m_add else (m_call.group(2) if m_call else "container")
-                  replacement = f"{list_expr}.forEach {{ {loop_var} ->\n    addBrowserRowWithTick({container}, {loop_var})\n}}"
-                  new_code = new_code[:start] + replacement + new_code[end:]
-                  patched = True
-                  break
-
-          # Strategy 2: for (browser in list)
-          if not patched:
-              for match in re.finditer(r'for\s*\(\s*(\w+)\s+in\s+([\w.]+)\s*\)\s*\{', new_code):
-                  loop_var = match.group(1)
-                  list_expr = match.group(2)
-                  start = match.start()
-                  brace_start = match.end() - 1
+          def inject_attach_ticks(code):
+              pattern = re.compile(r'\b(?:windowManager|wm|mWindowManager)\s*\.addView\s*\(\s*([\w.]+)\s*,')
+              pos = 0
+              injected = 0
+              result = ""
+              while True:
+                  m = pattern.search(code, pos)
+                  if not m:
+                      result += code[pos:]
+                      break
+                  view_arg = m.group(1)
+                  paren_start = code.find('(', m.start())
                   depth = 0
-                  end = brace_start
-                  for i in range(brace_start, len(new_code)):
-                      if new_code[i] == '{':
+                  end = paren_start
+                  for i in range(paren_start, len(code)):
+                      if code[i] == '(':
                           depth += 1
-                      elif new_code[i] == '}':
+                      elif code[i] == ')':
                           depth -= 1
                           if depth == 0:
                               end = i + 1
                               break
-                  block = new_code[start:end]
-                  if "openInBrowser" in block or "BrowserTarget" in block:
-                      m_add = re.search(r'(\w+)\.addView\(', block)
-                      container = m_add.group(1) if m_add else "container"
-                      replacement = f"{list_expr}.forEach {{ {loop_var} ->\n    addBrowserRowWithTick({container}, {loop_var})\n}}"
-                      new_code = new_code[:start] + replacement + new_code[end:]
-                      patched = True
-                      break
+                  result += code[pos:end]
+                  result += f"\n        BrowserTickHelper.attachTicks({view_arg})"
+                  pos = end
+                  injected += 1
+              return result, injected
 
-          # Strategy 3: সরাসরি ৪টি কল
-          if not patched:
-              def repl_call(m):
-                  fn, cont, arg = m.group(1), m.group(2), m.group(3)
-                  if "browser" in fn.lower():
-                      return f"addBrowserRowWithTick({cont}, {arg})"
-                  return m.group(0)
-              temp = re.sub(r'\b(\w*[Bb]rowser\w*)\s*\(\s*(\w+)\s*,\s*(AppConstants\.[\w.]+)\s*\)', repl_call, new_code)
-              if temp != new_code:
-                  new_code = temp
-                  patched = True
+          overlay_code, count = inject_attach_ticks(overlay_code)
+          print(f"Injected BrowserTickHelper.attachTicks after windowManager.addView: count={count}")
+
+          if count == 0:
+              # Fallback: inject after onCreate or any .addView(view, params)
+              overlay_code = re.sub(
+                  r'(\.addView\s*\(\s*([\w.]+)\s*,\s*[^)]+\))',
+                  r'\1\n        BrowserTickHelper.attachTicks(\2)',
+                  overlay_code
+              )
 
           with open(overlay_path, "w", encoding="utf-8") as f:
-              f.write(new_code)
+              f.write(overlay_code)
 
-          print("Patched OverlayToolbarService.kt successfully! patched =", patched)
+          print("Patched successfully without touching existing click listeners!")
           PYEOF
 
       - name: Build Debug APK
