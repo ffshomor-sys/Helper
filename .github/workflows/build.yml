@@ -215,8 +215,18 @@ jobs:
                   val url = normalizeUrl(AppConstants.INSTAGRAM_2FA_URL)
 
                   val selectedPkg = getSelectedBrowser(context)
-                  if (selectedPkg != null && openUrlInPackage(context, selectedPkg, url)) {
+                  if (selectedPkg != null) {
+                      if (!openUrlInPackage(context, selectedPkg, url)) {
+                          showToast(context, context.getString(R.string.browser_not_installed, selectedPkg))
+                      }
                       return
+                  }
+
+                  val instagramPkg = "com.instagram.android"
+                  if (isAppInstalled(context, instagramPkg)) {
+                      if (openUrlInPackage(context, instagramPkg, url)) {
+                          return
+                      }
                   }
 
                   val installedBrowsers = getInstalledBrowserPackages(context)
