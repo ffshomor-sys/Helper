@@ -23,48 +23,85 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Restore original working ZIP from Git history
+      - name: Find and Restore Original Project ZIP from Git History
         run: |
-          # আসল ২৩.৩ KB ভ্যালিড জিপটি Git ইতিহাস থেকে খুঁজে বের করা
-          COMMIT=$(git log --all --format=%H -- InstaFAOverlay.zip | while read c; do
-            SIZE=$(git cat-file -s "$c:InstaFAOverlay.zip" 2>/dev/null || echo 0)
-            if [ "$SIZE" -gt 15000 ]; then
-              echo "$c"
-              break
-            fi
-          done)
-          
-          if [ -z "$COMMIT" ]; then
-            COMMIT="5c32de3"
-          fi
-          
-          echo "Restoring InstaFAOverlay.zip from commit: $COMMIT"
-          git show "$COMMIT:InstaFAOverlay.zip" > original.zip
-          ls -lh original.zip
-          
+          python3 - << 'PYEOF'
+          import subprocess, sys
+
+          commits = subprocess.check_output(['git', 'rev-list', '--all']).decode().splitlines()
+          print(f"Total commits scanned: {len(commits)}")
+
+          zips = []
+          gradle_roots = []
+
+          for c in commits:
+              try:
+                  out = subprocess.check_output(['git', 'ls-tree', '-r', '-l', c], stderr=subprocess.DEVNULL).decode(errors='ignore')
+              except Exception:
+                  continue
+              for line in out.splitlines():
+                  parts = line.split(None, 4)
+                  if len(parts) < 5:
+                      continue
+                  mode, typ, sha, size, path = parts
+                  if typ != 'blob':
+                      continue
+                  try:
+                      sz = int(size)
+                  except:
+                      sz = 0
+                  if path.lower().endswith('.zip'):
+                      zips.append((sz, path, c))
+                  if path.endswith('settings.gradle') or path.endswith('settings.gradle.kts'):
+                      gradle_roots.append((path, c))
+
+          zips.sort(reverse=True)
+          print("Top ZIP files found in history:")
+          for sz, path, c in zips[:15]:
+              print(f"  {sz} bytes | {path} | commit {c}")
+
+          if zips:
+              best_sz, best_path, best_c = zips[0]
+              print(f"\n>>> Restoring largest ZIP: {best_path} ({best_sz} bytes) from {best_c}")
+              data = subprocess.check_output(['git', 'show', f'{best_c}:{best_path}'])
+              with open('original.zip', 'wb') as f:
+                  f.write(data)
+          elif gradle_roots:
+              best_path, best_c = gradle_roots[0]
+              print(f"\n>>> No ZIP found, archiving Gradle tree from {best_c}")
+              subprocess.check_call(['git', 'archive', '-o', 'original.zip', best_c])
+          else:
+              print("ERROR: No ZIP or Gradle project found in git history!")
+              sys.exit(1)
+          PYEOF
+
           mkdir -p extracted
           unzip -o original.zip -d extracted
-          echo "Extracted files:"
-          find extracted -maxdepth 3 -name "*.gradle*" -o -name "gradlew"
+          echo "=== Extracted structure ==="
+          find extracted -maxdepth 4 | head -n 50
 
       - name: Patch Kotlin code (Tick box + Browser 2FA fix)
         run: |
           python3 - << 'PYEOF'
-          import os, re, sys
+          import os, re, sys, textwrap
 
-          # ১. সোর্স ফোল্ডার খুঁজে বের করা
           base = None
           for root, dirs, files in os.walk("extracted"):
               if "BrowserLauncher.kt" in files and "OverlayToolbarService.kt" in files:
                   base = root
                   break
-          if not base:
-              print("ERROR: Kotlin source folder not found!")
-              sys.exit(1)
-          print("Found Kotlin source dir:", base)
 
-          # ২. নতুন BrowserLauncher.kt লেখা (টিক করা ব্রাউজার মনে রাখবে)
-          browser_launcher_code = r'''package com.example.insta2faoverlay
+          if not base:
+              print("ERROR: Kotlin source folder not found inside extracted project!")
+              for root, dirs, files in os.walk("extracted"):
+                  for f in files:
+                      if f.endswith(".kt"):
+                          print("Found kt:", os.path.join(root, f))
+              sys.exit(1)
+
+          print("Kotlin source dir:", base)
+
+          browser_launcher_code = textwrap.dedent(r'''package com.example.insta2faoverlay
 
           import android.app.usage.UsageEvents
           import android.app.usage.UsageStatsManager
@@ -168,26 +205,26 @@ jobs:
                       "https://www.instagram.com/accounts/two_factor_authentication/"
                   }
 
-                  // ১. ওভারলে থেকে টিক দেওয়া ব্রাউজার থাকলে সরাসরি সেখানেই খোলা
+                  // 1. Tick করা ব্রাউজার থাকলে সেখানেই খুলবে
                   val selectedPkg = getSelectedBrowser(context)
                   if (selectedPkg != null && openUrlInPackage(context, selectedPkg, url)) {
                       return
                   }
 
-                  // ২. টিক না দেওয়া থাকলে বর্তমানে ওপেন থাকা ব্রাউজার খোঁজা
+                  // 2. Tick না থাকলে বর্তমানে ওপেন থাকা ব্রাউজার খুঁজবে
                   val installedBrowsers = getInstalledBrowserPackages(context)
                   val currentBrowser = findCurrentBrowserPackage(context, installedBrowsers)
                   if (currentBrowser != null && openUrlInPackage(context, currentBrowser, url)) {
                       return
                   }
 
-                  // ৩. ডিফল্ট ব্রাউজারে খোলা (Instagram অ্যাপে নয়)
+                  // 3. ডিফল্ট ব্রাউজারে খুলবে (Instagram অ্যাপে নয়)
                   val defaultBrowser = getDefaultBrowserPackage(context, installedBrowsers)
                   if (defaultBrowser != null && openUrlInPackage(context, defaultBrowser, url)) {
                       return
                   }
 
-                  // ৪. অন্য যেকোনো ইনস্টল করা ব্রাউজারে খোলা
+                  // 4. অন্য যেকোনো ইনস্টল করা ব্রাউজারে খুলবে
                   for (pkg in installedBrowsers) {
                       if (openUrlInPackage(context, pkg, url)) {
                           return
@@ -364,34 +401,38 @@ jobs:
                   }
               }
           }
-          '''
+          ''').lstrip()
 
           with open(os.path.join(base, "BrowserLauncher.kt"), "w", encoding="utf-8") as f:
               f.write(browser_launcher_code)
 
-          # ৩. OverlayToolbarService.kt-এ চারটি ব্রাউজারের পাশে টিক বক্স বসানো
           overlay_path = os.path.join(base, "OverlayToolbarService.kt")
           with open(overlay_path, "r", encoding="utf-8") as f:
               code = f.read()
 
-          # প্রয়োজনীয় import যোগ করা
+          print("=== Original OverlayToolbarService.kt (first 80 lines) ===")
+          print("\n".join(code.splitlines()[:80]))
+
           needed_imports = [
+              "import android.content.Context",
               "import android.content.res.ColorStateList",
               "import android.graphics.Color",
               "import android.graphics.drawable.GradientDrawable",
               "import android.view.Gravity",
               "import android.view.ViewGroup",
-              "import android.widget.CheckBox"
+              "import android.widget.CheckBox",
+              "import android.widget.LinearLayout",
+              "import android.widget.TextView"
           ]
           for imp in needed_imports:
               if imp not in code:
                   code = re.sub(r'(package\s+[\w.]+\s*\n)', r'\1\n' + imp + '\n', code, count=1)
 
-          # হেল্পার ফাংশন (টিক বক্সসহ ব্রাউজার বাটন তৈরি করে)
-          tick_helper = r'''
+          tick_helper = textwrap.dedent(r'''
               private fun addBrowserRowWithTick(parent: ViewGroup, browser: AppConstants.BrowserTarget) {
+                  val ctx: Context = this
                   val density = resources.displayMetrics.density
-                  val row = LinearLayout(this).apply {
+                  val row = LinearLayout(ctx).apply {
                       orientation = LinearLayout.HORIZONTAL
                       gravity = Gravity.CENTER_VERTICAL
                       layoutParams = ViewGroup.MarginLayoutParams(
@@ -402,7 +443,7 @@ jobs:
                           bottomMargin = (5 * density).toInt()
                       }
                   }
-                  val btn = TextView(this).apply {
+                  val btn = TextView(ctx).apply {
                       text = "🌐  ${browser.displayName}"
                       textSize = 15f
                       setTextColor(Color.parseColor("#FFFFFF"))
@@ -414,20 +455,31 @@ jobs:
                       }
                       layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                       setOnClickListener {
-                          BrowserLauncher.openInBrowser(this@OverlayToolbarService, browser)
+                          BrowserLauncher.openInBrowser(ctx, browser)
                       }
                   }
-                  val tick = CheckBox(this).apply {
-                      isChecked = BrowserLauncher.isBrowserSelected(this@OverlayToolbarService, browser.packageName)
+                  val tick = CheckBox(ctx).apply {
+                      isChecked = BrowserLauncher.isBrowserSelected(ctx, browser.packageName)
                       buttonTintList = ColorStateList.valueOf(Color.parseColor("#4CAF50"))
                       scaleX = 1.25f
                       scaleY = 1.25f
                       setPadding((8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt())
                       setOnCheckedChangeListener { _, checked ->
                           if (checked) {
-                              BrowserLauncher.setSelectedBrowser(this@OverlayToolbarService, browser.packageName)
-                          } else if (BrowserLauncher.isBrowserSelected(this@OverlayToolbarService, browser.packageName)) {
-                              BrowserLauncher.setSelectedBrowser(this@OverlayToolbarService, "")
+                              BrowserLauncher.setSelectedBrowser(ctx, browser.packageName)
+                              for (i in 0 until parent.childCount) {
+                                  val child = parent.getChildAt(i)
+                                  if (child is ViewGroup) {
+                                      for (j in 0 until child.childCount) {
+                                          val sub = child.getChildAt(j)
+                                          if (sub is CheckBox && sub !== this@apply) {
+                                              sub.isChecked = false
+                                          }
+                                      }
+                                  }
+                              }
+                          } else if (BrowserLauncher.isBrowserSelected(ctx, browser.packageName)) {
+                              BrowserLauncher.setSelectedBrowser(ctx, "")
                           }
                       }
                   }
@@ -435,101 +487,81 @@ jobs:
                   row.addView(tick)
                   parent.addView(row)
               }
-          '''
+          ''').lstrip()
 
-          # ব্রাউজার লুপ বা কল খুঁজে বের করে টিক বক্সসহ রো দিয়ে রিপ্লেস করা
           patched = False
+          new_code = code
 
-          # কেস ১: forEach বা for লুপ
-          for match in list(re.finditer(r'(AppConstants\.[\w.]+|BROWSER_TARGETS|browserTargets|browsers)\s*\.forEach\s*\{\s*(\w+)?\s*->?', code)):
+          # Strategy 1: forEach { browser -> ... openInBrowser ... }
+          for match in list(re.finditer(r'([\w.]+)\s*\.forEach\s*\{\s*(\w+)?\s*->?', new_code)):
               list_expr = match.group(1)
               loop_var = match.group(2) or "it"
               start = match.start()
-              brace_start = code.find('{', start)
+              brace_start = new_code.find('{', start)
               depth = 0
               end = brace_start
-              for i in range(brace_start, len(code)):
-                  if code[i] == '{':
+              for i in range(brace_start, len(new_code)):
+                  if new_code[i] == '{':
                       depth += 1
-                  elif code[i] == '}':
+                  elif new_code[i] == '}':
                       depth -= 1
                       if depth == 0:
                           end = i + 1
                           break
-              block = code[start:end]
-              if "openInBrowser" in block:
-                  m_cont = re.search(r'(\w+)\.addView\(', block)
-                  container = m_cont.group(1) if m_cont else "menuContainer"
-                  if not m_cont:
-                      m_call = re.search(r'(\w+)\s*\([^)]*\)\s*\{', block)
-                      if m_call:
-                          helper_name = m_call.group(1)
-                          m_fun = re.search(r'fun\s+' + helper_name + r'\s*\([^)]*\)[^{]*\{', code)
-                          if m_fun:
-                              f_start = m_fun.end() - 1
-                              f_depth = 0
-                              f_end = f_start
-                              for i in range(f_start, len(code)):
-                                  if code[i] == '{': f_depth += 1
-                                  elif code[i] == '}':
-                                      f_depth -= 1
-                                      if f_depth == 0:
-                                          f_end = i + 1
-                                          break
-                              f_body = code[f_start:f_end]
-                              m_c2 = re.search(r'(\w+)\.addView\(', f_body)
-                              if m_c2:
-                                  container = m_c2.group(1)
+              block = new_code[start:end]
+              if "openInBrowser" in block or "BrowserTarget" in block:
+                  m_add = re.search(r'(\w+)\.addView\(', block)
+                  m_call = re.search(r'(\w+)\s*\(\s*(\w+)\s*,\s*' + re.escape(loop_var), block)
+                  container = m_add.group(1) if m_add else (m_call.group(2) if m_call else "container")
                   replacement = f"{list_expr}.forEach {{ {loop_var} ->\n    addBrowserRowWithTick({container}, {loop_var})\n}}"
-                  code = code[:start] + replacement + code[end:]
+                  new_code = new_code[:start] + replacement + new_code[end:]
                   patched = True
                   break
 
-          # কেস ২: সাধারণ for লুপ
+          # Strategy 2: for (browser in list) { ... }
           if not patched:
-              for match in re.finditer(r'for\s*\(\s*(\w+)\s+in\s+([\w.]+)\s*\)\s*\{', code):
+              for match in re.finditer(r'for\s*\(\s*(\w+)\s+in\s+([\w.]+)\s*\)\s*\{', new_code):
                   loop_var = match.group(1)
                   list_expr = match.group(2)
                   start = match.start()
                   brace_start = match.end() - 1
                   depth = 0
                   end = brace_start
-                  for i in range(brace_start, len(code)):
-                      if code[i] == '{': depth += 1
-                      elif code[i] == '}':
+                  for i in range(brace_start, len(new_code)):
+                      if new_code[i] == '{':
+                          depth += 1
+                      elif new_code[i] == '}':
                           depth -= 1
                           if depth == 0:
                               end = i + 1
                               break
-                  block = code[start:end]
-                  if "openInBrowser" in block:
-                      m_cont = re.search(r'(\w+)\.addView\(', block)
-                      container = m_cont.group(1) if m_cont else "menuContainer"
+                  block = new_code[start:end]
+                  if "openInBrowser" in block or "BrowserTarget" in block:
+                      m_add = re.search(r'(\w+)\.addView\(', block)
+                      container = m_add.group(1) if m_add else "container"
                       replacement = f"{list_expr}.forEach {{ {loop_var} ->\n    addBrowserRowWithTick({container}, {loop_var})\n}}"
-                      code = code[:start] + replacement + code[end:]
+                      new_code = new_code[:start] + replacement + new_code[end:]
                       patched = True
                       break
 
-          # কেস ৩: সরাসরি ৪টি আলাদা openInBrowser কল থাকলে
+          # Strategy 3: Direct calls like addBrowserButton(container, AppConstants.BrowserTarget.CHROME)
           if not patched:
-              def repl_explicit(m):
-                  arg = m.group(1).strip()
-                  return f"addBrowserRowWithTick(menuContainer, {arg})"
-              new_code = re.sub(
-                  r'\w+\s*\([^)]*\)\s*\{\s*BrowserLauncher\.openInBrowser\([^,]+,\s*([^)]+)\)\s*\}',
-                  repl_explicit,
-                  code
-              )
-              if new_code != code:
-                  code = new_code
+              def repl_call(m):
+                  fn, cont, arg = m.group(1), m.group(2), m.group(3)
+                  if "browser" in fn.lower():
+                      return f"addBrowserRowWithTick({cont}, {arg})"
+                  return m.group(0)
+              temp = re.sub(r'\b(\w*[Bb]rowser\w*)\s*\(\s*(\w+)\s*,\s*(AppConstants\.[\w.]+)\s*\)', repl_call, new_code)
+              if temp != new_code:
+                  new_code = temp
                   patched = True
 
-          # ফাইলের শেষে হেল্পার ফাংশন যোগ করা
-          last_brace = code.rfind('}')
-          code = code[:last_brace] + "\n" + tick_helper + "\n" + code[last_brace:]
+          last_brace = new_code.rfind('}')
+          if last_brace != -1:
+              new_code = new_code[:last_brace] + "\n" + tick_helper + "\n" + new_code[last_brace:]
 
           with open(overlay_path, "w", encoding="utf-8") as f:
-              f.write(code)
+              f.write(new_code)
 
           print("Patched OverlayToolbarService.kt successfully! patched =", patched)
           PYEOF
@@ -537,15 +569,21 @@ jobs:
       - name: Build Debug APK
         run: |
           GRADLEW=$(find extracted -name "gradlew" -type f | head -n 1)
-          if [ -z "$GRADLEW" ]; then
-            echo "ERROR: gradlew not found"
-            exit 1
+          if [ -n "$GRADLEW" ]; then
+            PROJECT_DIR=$(dirname "$GRADLEW")
+            cd "$PROJECT_DIR"
+            chmod +x ./gradlew
+            ./gradlew assembleDebug
+          else
+            SETTINGS=$(find extracted -name "settings.gradle" -o -name "settings.gradle.kts" | head -n 1)
+            if [ -z "$SETTINGS" ]; then
+              echo "ERROR: No Gradle project found!"
+              exit 1
+            fi
+            PROJECT_DIR=$(dirname "$SETTINGS")
+            cd "$PROJECT_DIR"
+            gradle assembleDebug
           fi
-          PROJECT_DIR=$(dirname "$GRADLEW")
-          echo "Building in: $PROJECT_DIR"
-          cd "$PROJECT_DIR"
-          chmod +x ./gradlew
-          ./gradlew assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
