@@ -93,10 +93,6 @@ jobs:
 
           if not base:
               print("ERROR: Kotlin source folder not found inside extracted project!")
-              for root, dirs, files in os.walk("extracted"):
-                  for f in files:
-                      if f.endswith(".kt"):
-                          print("Found kt:", os.path.join(root, f))
               sys.exit(1)
 
           print("Kotlin source dir:", base)
@@ -406,93 +402,91 @@ jobs:
           with open(os.path.join(base, "BrowserLauncher.kt"), "w", encoding="utf-8") as f:
               f.write(browser_launcher_code)
 
+          # নতুন টপ-লেভেল হেল্পার ফাইল তৈরি (যাতে Unresolved reference না আসে)
+          helper_file_code = textwrap.dedent(r'''package com.example.insta2faoverlay
+
+          import android.content.Context
+          import android.content.res.ColorStateList
+          import android.graphics.Color
+          import android.graphics.drawable.GradientDrawable
+          import android.view.Gravity
+          import android.view.ViewGroup
+          import android.widget.CheckBox
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          fun addBrowserRowWithTick(parent: ViewGroup, browser: AppConstants.BrowserTarget) {
+              val ctx: Context = parent.context
+              val density = ctx.resources.displayMetrics.density
+              val row = LinearLayout(ctx).apply {
+                  orientation = LinearLayout.HORIZONTAL
+                  gravity = Gravity.CENTER_VERTICAL
+                  layoutParams = ViewGroup.MarginLayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT,
+                      ViewGroup.LayoutParams.WRAP_CONTENT
+                  ).apply {
+                      topMargin = (5 * density).toInt()
+                      bottomMargin = (5 * density).toInt()
+                  }
+              }
+              val btn = TextView(ctx).apply {
+                  text = "🌐  ${browser.displayName}"
+                  textSize = 15f
+                  setTextColor(Color.parseColor("#FFFFFF"))
+                  gravity = Gravity.CENTER_VERTICAL
+                  setPadding((16 * density).toInt(), (12 * density).toInt(), (16 * density).toInt(), (12 * density).toInt())
+                  background = GradientDrawable().apply {
+                      setColor(Color.parseColor("#2D2D35"))
+                      cornerRadius = 14 * density
+                  }
+                  layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                  setOnClickListener {
+                      BrowserLauncher.openInBrowser(ctx, browser)
+                  }
+              }
+              val tick = CheckBox(ctx).apply {
+                  isChecked = BrowserLauncher.isBrowserSelected(ctx, browser.packageName)
+                  buttonTintList = ColorStateList.valueOf(Color.parseColor("#4CAF50"))
+                  scaleX = 1.25f
+                  scaleY = 1.25f
+                  setPadding((8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt())
+                  setOnCheckedChangeListener { _, checked ->
+                      if (checked) {
+                          BrowserLauncher.setSelectedBrowser(ctx, browser.packageName)
+                          for (i in 0 until parent.childCount) {
+                              val child = parent.getChildAt(i)
+                              if (child is ViewGroup) {
+                                  for (j in 0 until child.childCount) {
+                                      val sub = child.getChildAt(j)
+                                      if (sub is CheckBox && sub !== this@apply) {
+                                          sub.isChecked = false
+                                      }
+                                  }
+                              }
+                          }
+                      } else if (BrowserLauncher.isBrowserSelected(ctx, browser.packageName)) {
+                          BrowserLauncher.setSelectedBrowser(ctx, "")
+                      }
+                  }
+              }
+              row.addView(btn)
+              row.addView(tick)
+              parent.addView(row)
+          }
+          ''').lstrip()
+
+          with open(os.path.join(base, "BrowserTickHelper.kt"), "w", encoding="utf-8") as f:
+              f.write(helper_file_code)
+
+          # OverlayToolbarService.kt-এ শুধু ৪টি ব্রাউজার বাটনের কল পরিবর্তন করা
           overlay_path = os.path.join(base, "OverlayToolbarService.kt")
           with open(overlay_path, "r", encoding="utf-8") as f:
               code = f.read()
 
-          print("=== Original OverlayToolbarService.kt (first 80 lines) ===")
-          print("\n".join(code.splitlines()[:80]))
-
-          needed_imports = [
-              "import android.content.Context",
-              "import android.content.res.ColorStateList",
-              "import android.graphics.Color",
-              "import android.graphics.drawable.GradientDrawable",
-              "import android.view.Gravity",
-              "import android.view.ViewGroup",
-              "import android.widget.CheckBox",
-              "import android.widget.LinearLayout",
-              "import android.widget.TextView"
-          ]
-          for imp in needed_imports:
-              if imp not in code:
-                  code = re.sub(r'(package\s+[\w.]+\s*\n)', r'\1\n' + imp + '\n', code, count=1)
-
-          tick_helper = textwrap.dedent(r'''
-              private fun addBrowserRowWithTick(parent: ViewGroup, browser: AppConstants.BrowserTarget) {
-                  val ctx: Context = this
-                  val density = resources.displayMetrics.density
-                  val row = LinearLayout(ctx).apply {
-                      orientation = LinearLayout.HORIZONTAL
-                      gravity = Gravity.CENTER_VERTICAL
-                      layoutParams = ViewGroup.MarginLayoutParams(
-                          ViewGroup.LayoutParams.MATCH_PARENT,
-                          ViewGroup.LayoutParams.WRAP_CONTENT
-                      ).apply {
-                          topMargin = (5 * density).toInt()
-                          bottomMargin = (5 * density).toInt()
-                      }
-                  }
-                  val btn = TextView(ctx).apply {
-                      text = "🌐  ${browser.displayName}"
-                      textSize = 15f
-                      setTextColor(Color.parseColor("#FFFFFF"))
-                      gravity = Gravity.CENTER_VERTICAL
-                      setPadding((16 * density).toInt(), (12 * density).toInt(), (16 * density).toInt(), (12 * density).toInt())
-                      background = GradientDrawable().apply {
-                          setColor(Color.parseColor("#2D2D35"))
-                          cornerRadius = 14 * density
-                      }
-                      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                      setOnClickListener {
-                          BrowserLauncher.openInBrowser(ctx, browser)
-                      }
-                  }
-                  val tick = CheckBox(ctx).apply {
-                      isChecked = BrowserLauncher.isBrowserSelected(ctx, browser.packageName)
-                      buttonTintList = ColorStateList.valueOf(Color.parseColor("#4CAF50"))
-                      scaleX = 1.25f
-                      scaleY = 1.25f
-                      setPadding((8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt())
-                      setOnCheckedChangeListener { _, checked ->
-                          if (checked) {
-                              BrowserLauncher.setSelectedBrowser(ctx, browser.packageName)
-                              for (i in 0 until parent.childCount) {
-                                  val child = parent.getChildAt(i)
-                                  if (child is ViewGroup) {
-                                      for (j in 0 until child.childCount) {
-                                          val sub = child.getChildAt(j)
-                                          if (sub is CheckBox && sub !== this@apply) {
-                                              sub.isChecked = false
-                                          }
-                                      }
-                                  }
-                              }
-                          } else if (BrowserLauncher.isBrowserSelected(ctx, browser.packageName)) {
-                              BrowserLauncher.setSelectedBrowser(ctx, "")
-                          }
-                      }
-                  }
-                  row.addView(btn)
-                  row.addView(tick)
-                  parent.addView(row)
-              }
-          ''').lstrip()
-
           patched = False
           new_code = code
 
-          # Strategy 1: forEach { browser -> ... openInBrowser ... }
+          # Strategy 1: forEach লুপ
           for match in list(re.finditer(r'([\w.]+)\s*\.forEach\s*\{\s*(\w+)?\s*->?', new_code)):
               list_expr = match.group(1)
               loop_var = match.group(2) or "it"
@@ -518,7 +512,7 @@ jobs:
                   patched = True
                   break
 
-          # Strategy 2: for (browser in list) { ... }
+          # Strategy 2: for (browser in list) লুপ
           if not patched:
               for match in re.finditer(r'for\s*\(\s*(\w+)\s+in\s+([\w.]+)\s*\)\s*\{', new_code):
                   loop_var = match.group(1)
@@ -544,7 +538,7 @@ jobs:
                       patched = True
                       break
 
-          # Strategy 3: Direct calls like addBrowserButton(container, AppConstants.BrowserTarget.CHROME)
+          # Strategy 3: সরাসরি ৪টি ব্রাউজারের আলাদা আলাদা কল
           if not patched:
               def repl_call(m):
                   fn, cont, arg = m.group(1), m.group(2), m.group(3)
@@ -555,10 +549,6 @@ jobs:
               if temp != new_code:
                   new_code = temp
                   patched = True
-
-          last_brace = new_code.rfind('}')
-          if last_brace != -1:
-              new_code = new_code[:last_brace] + "\n" + tick_helper + "\n" + new_code[last_brace:]
 
           with open(overlay_path, "w", encoding="utf-8") as f:
               f.write(new_code)
